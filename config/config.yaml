@@ -1,0 +1,132 @@
+# ============================================================
+# AuraInspect AI - Day 2 Shared Configuration
+# ============================================================
+
+project:
+  name: "AuraInspect AI"
+  config_version: "v0.1"
+
+# ------------------------------------------------------------
+# Supported crops
+# ------------------------------------------------------------
+
+crops:
+  tomato:
+    enabled: true
+  guava:
+    enabled: true
+
+# ------------------------------------------------------------
+# Routing bins
+# Defect-first, size-second
+# ------------------------------------------------------------
+
+bins:
+  1: "High-quality large fruit"
+  2: "High-quality medium fruit"
+  3: "Review bin / uncertain fruit, a person decides"
+  4: "Visible defect above 5% / reject"
+
+routing:
+  order:
+    - defect
+    - size
+
+  size_required_only_for_low_defect: true
+
+  # Provisional prototype threshold; not yet validated.
+  # defect <= limit -> graded by size (Bin 1 / Bin 2); defect > limit -> Bin 4.
+  # Bin 3 is the review bin: uncertain fruit waits there for a person.
+  thresholds:
+    defect_low_pct: 5.0
+
+  below_minimum_size:
+    automatic_bin: false
+    review_required: true
+
+# ------------------------------------------------------------
+# Size definitions
+# ------------------------------------------------------------
+
+size_definition:
+  tomato:
+    method: "mean_of_two_minimum_area_rectangle_sides"
+    size_mm: "mean(width_mm, length_mm)"
+
+  guava:
+    method: "not_implemented"
+    size_mm: null
+
+# ------------------------------------------------------------
+# Initial review-margin placeholders
+# These are engineering placeholders only.
+# They are NOT measured error estimates.
+# Final practical margins are selected later from the
+# MARGIN subset after the final CV implementation.
+# ------------------------------------------------------------
+
+review_margins:
+  initial_placeholder_points: 3
+
+  defect_boundary:
+    lower_offset_points: -3
+    upper_offset_points: 3  # applies around the single 5% limit
+
+  size_boundary:
+    lower_offset_mm: null
+    upper_offset_mm: null
+
+# ------------------------------------------------------------
+# Dataset split protocol
+# Split is assigned at capture time.
+# ------------------------------------------------------------
+
+dataset:
+  splits:
+    - DEVELOPMENT
+    - MARGIN
+    - HELD_OUT
+
+  assign_split_at_capture: true
+  physical_fruit_must_stay_in_one_split: true
+  multiple_views_same_split: true
+  background_variants_same_split: true
+
+  held_out_labels_protected: true
+
+# ------------------------------------------------------------
+# Evaluation definitions
+# ------------------------------------------------------------
+
+evaluation:
+  suggested_case_accuracy: true
+  all_case_accuracy: true
+  abstention_rate: true
+
+  review_metrics:
+    review_rate: true
+    error_capture: true
+    review_induced_errors: true
+    grader_agreement: true
+
+  wrong_bin_severity:
+    enabled: true
+    report_unweighted_accuracy: true
+    report_severe_error_count: true
+    weighted_severity_is_supplementary: true
+
+# ------------------------------------------------------------
+# Review / abstention principle
+# ------------------------------------------------------------
+
+review:
+  uncertainty_aware_human_review: true
+  ai_suggestion_preserved_when_review_triggered: true
+  final_bin_empty_until_accepted_or_reviewed: true
+
+# ------------------------------------------------------------
+# Frozen inspection interface
+# ------------------------------------------------------------
+
+inspection:
+  function_signature: "inspect_image(image, crop)"

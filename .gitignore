@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.vscode/
+.pytest_cache/
+*.log
+
+# API virtual environment
+.venv_api_v2/
+
+# Generated inspection data
+data/images/
+data/inspection_results.csv
+data/batches.csv
+backup_before_latest_changes/
+.venv_api_v3/

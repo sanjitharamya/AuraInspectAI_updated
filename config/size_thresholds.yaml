@@ -1,0 +1,16 @@
+# Size cut-offs used by api.py (core/ and its tests are not touched).
+# PLACEHOLDER VALUES - set them from your labelled data and the grading rules.
+#   size >= large_min_mm   -> Bin 1
+#   size >= medium_min_mm  -> Bin 2
+#   size <  medium_min_mm  -> sent to human review (below_minimum_size)
+size_thresholds:
+  tomato:
+    large_min_mm: 60
+    medium_min_mm: 40
+
+# Review band around the 5% defect limit (percentage points).
+# core/config.yaml uses 3 (a placeholder), which sends every fruit with 2-8% defect to review,
+# so Bin 1 / Bin 2 only happen below 2%. 1.0 is a starting point; choose the final value
+# from the MARGIN subset once it is labelled.
+review_margins:
+  initial_placeholder_points: 1.0
