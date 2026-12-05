@@ -8,6 +8,7 @@ from core.quality import evaluate_image_quality
 from core.quality_config import check_quality
 from core.size_measurement import measure_tomato_dimensions_px
 from vision.segmentation import segment_tomato_with_quality
+from vision import defect_model
 
 
 def calculate_defect_pct(image: np.ndarray, mask: np.ndarray) -> float:
@@ -208,6 +209,47 @@ def calculate_defect_pct(image: np.ndarray, mask: np.ndarray) -> float:
     defect_pixels = int(np.count_nonzero((cleaned > 0) & inspected))
     return float(100.0 * defect_pixels / inspected_pixels)
 
+def _defect_limit() -> float:
+    """The single defect limit (%) from config/config.yaml."""
+    try:
+        from core.routing import _load_config
+
+        return float(_load_config()["routing"]["thresholds"]["defect_low_pct"])
+    except Exception:
+        return 5.0
+
+
+def assess_defect(image: np.ndarray, mask: np.ndarray) -> "tuple[float, bool]":
+    """
+    Returns (defect_pct, needs_review).
+
+    Two independent methods are used:
+      * the trained U-Net (vision/defect_model.py)  -> the reported defect %
+      * the old colour heuristic (calculate_defect_pct) -> a cross-check
+
+    If they fall on different sides of the defect limit (for example the
+    model says 11% but the colour method says 1%), the result is NOT trusted
+    automatically: needs_review=True sends the fruit to a person instead of
+    silently putting it into Bin 1 or Bin 4.
+
+    If the model is unavailable or fails, the heuristic is used alone.
+    """
+    heuristic = calculate_defect_pct(image, mask)
+
+    if not defect_model.is_available():
+        return heuristic, False
+
+    try:
+        model_pct = defect_model.calculate_defect_pct_model(image, mask)
+    except Exception as exc:  # never let a model problem break inspection
+        print(f"[AuraInspect] defect model failed, using heuristic: {exc}")
+        return heuristic, False
+
+    limit = _defect_limit()
+    disagree = (model_pct > limit) != (heuristic > limit)
+    return float(model_pct), bool(disagree)
+
+
 def inspect_image(image: Any, crop: str) -> VisionResult:
     """
     Shared inspection interface.
@@ -285,7 +327,11 @@ def inspect_array(image: Any, crop: str) -> VisionResult:
     length_px = None
 
     if fruit_found:
-        defect_pct = calculate_defect_pct(image, mask)
+        defect_pct, defect_disagreement = assess_defect(image, mask)
+        if defect_disagreement:
+            # model and colour method disagree about the defect limit:
+            # a person decides (routes to the review bin, AI suggestion kept)
+            review_reasons.append("defect_boundary")
         width_px, length_px = measure_tomato_dimensions_px(mask)
         review_reasons.append("calibration_invalid")
 

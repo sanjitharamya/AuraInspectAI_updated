@@ -16,3 +16,7 @@ data/inspection_results.csv
 data/batches.csv
 backup_before_latest_changes/
 .venv_api_v3/
+.venv_api_v3/
+# Ignore model files except the required trained defect model
+models/*.pth
+!models/defect_unet_best_20261008_174717.pth

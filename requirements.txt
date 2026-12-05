@@ -5,3 +5,10 @@ pandas==2.3.3
 PyYAML==6.0.2
 pytest==8.4.2
 matplotlib==3.10.6
+
+# --- added for rembg segmentation + U-Net defect model ---
+rembg[cpu]
+onnxruntime
+pillow
+torch
+segmentation-models-pytorch

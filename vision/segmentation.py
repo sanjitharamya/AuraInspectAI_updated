@@ -1,234 +1,579 @@
+"""
+AuraInspect tomato segmentation.
+
+Pipeline:
+
+    Original image
+          |
+          v
+    rembg / ISNet saliency
+          |
+          v
+    Alpha mask
+          |
+          v
+    Otsu threshold
+          |
+          v
+    Largest connected component
+          |
+          v
+    Hole filling
+          |
+          v
+    Vegetation / shadow boundary cleanup
+          |
+          v
+    Largest component again
+          |
+          v
+    Morphological smoothing
+          |
+          v
+    Final fruit mask
+          |
+          v
+    Overlay
+
+This module keeps compatibility with the existing AuraInspect
+Day 4 test interface.
+"""
+
+from pathlib import Path
+from typing import Optional, Tuple
+
 import cv2
 import numpy as np
-from typing import Tuple, Optional
 
 
 # ============================================================
-# 1. ESTIMATE BACKGROUND COLOR
+# CONFIGURATION
 # ============================================================
 
-def estimate_background_color(
+DEFAULT_MODEL = "isnet-general-use"
+
+# Boundary cleanup strength.
+# This is relative to the detected fruit size.
+BAND_FRACTION = 0.05
+
+# Cached rembg sessions.
+_SESSIONS = {}
+
+
+# ============================================================
+# 1. REMBG SESSION
+# ============================================================
+
+def get_session(
+    model_name: str = DEFAULT_MODEL
+):
+    """
+    Create or reuse a rembg inference session.
+    """
+
+    if model_name not in _SESSIONS:
+
+        try:
+            from rembg import new_session
+
+        except ImportError as exc:
+
+            raise ImportError(
+                'rembg is required. '
+                'Install it with: pip install "rembg[cpu]"'
+            ) from exc
+
+        _SESSIONS[model_name] = new_session(
+            model_name
+        )
+
+    return _SESSIONS[model_name]
+
+
+# ============================================================
+# 2. COMPUTE SALIENCY ALPHA
+# ============================================================
+
+def compute_alpha(
     image: np.ndarray,
-    border_ratio: float = 0.05
+    model_name: str = DEFAULT_MODEL
 ) -> np.ndarray:
     """
-    Estimate the background color from the image borders.
+    Run rembg and return a grayscale foreground probability/
+    alpha mask.
 
-    The controlled setup uses a matte background, so the outer
-    border of the image should mainly contain background pixels.
-
-    Returns:
-        Median LAB background color.
+    255 = strong foreground
+    0   = strong background
     """
 
     if image is None:
-        raise ValueError("Input image is None.")
+        raise ValueError(
+            "Input image is None."
+        )
 
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError(
             "Input image must be a BGR color image."
         )
 
-    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    from PIL import Image
+    from rembg import remove
 
-    height, width = lab.shape[:2]
-
-    border = max(
-        1,
-        int(min(height, width) * border_ratio)
+    session = get_session(
+        model_name
     )
 
-    # Extract pixels from all four borders
-    top = lab[:border, :, :]
-    bottom = lab[height - border:, :, :]
-    left = lab[:, :border, :]
-    right = lab[:, width - border:, :]
-
-    border_pixels = np.concatenate(
-        [
-            top.reshape(-1, 3),
-            bottom.reshape(-1, 3),
-            left.reshape(-1, 3),
-            right.reshape(-1, 3),
-        ],
-        axis=0
+    # OpenCV BGR -> RGB
+    rgb = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2RGB
     )
 
-    # Median is resistant to small noise and outliers
-    background_color = np.median(
-        border_pixels,
-        axis=0
+    pil_image = Image.fromarray(
+        rgb
     )
 
-    return background_color.astype(np.float32)
+    alpha = remove(
+        pil_image,
+        session=session,
+        only_mask=True,
+        post_process_mask=False
+    )
+
+    alpha = np.asarray(
+        alpha,
+        dtype=np.uint8
+    )
+
+    if alpha.ndim == 3:
+        alpha = alpha[:, :, 0]
+
+    height, width = image.shape[:2]
+
+    if alpha.shape != (
+        height,
+        width
+    ):
+
+        alpha = cv2.resize(
+            alpha,
+            (width, height),
+            interpolation=cv2.INTER_LINEAR
+        )
+
+    return alpha
 
 
 # ============================================================
-# 2. CREATE BACKGROUND MASK
+# 3. ALPHA -> BINARY MASK
 # ============================================================
 
-def create_background_mask(
-    image: np.ndarray,
-    background_color: np.ndarray,
-    threshold: float = 18.0
+def alpha_to_mask(
+    alpha: np.ndarray,
+    threshold: Optional[int] = None
 ) -> np.ndarray:
     """
-    Separate foreground from the background using LAB distance.
+    Convert soft rembg alpha into a binary mask.
 
-    White (255) = possible foreground
-    Black (0)   = background
+    If threshold is None, Otsu thresholding is used.
     """
+
+    if alpha is None:
+        raise ValueError(
+            "Alpha image is None."
+        )
+
+    if threshold is not None:
+
+        threshold = int(
+            max(
+                0,
+                min(
+                    255,
+                    threshold
+                )
+            )
+        )
+
+        mask = (
+            alpha >= threshold
+        ).astype(
+            np.uint8
+        ) * 255
+
+    else:
+
+        _, mask = cv2.threshold(
+            alpha,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+    # Fallback for degenerate masks.
+    nonzero = np.count_nonzero(
+        mask
+    )
+
+    if (
+        nonzero == 0
+        or
+        nonzero == mask.size
+    ):
+
+        mask = (
+            alpha >= 127
+        ).astype(
+            np.uint8
+        ) * 255
+
+    return mask
+
+
+# ============================================================
+# 4. LARGEST COMPONENT
+# ============================================================
+
+def largest_component(
+    mask: np.ndarray
+) -> np.ndarray:
+    """
+    Keep only the largest connected foreground component.
+
+    This is important because rembg may occasionally produce
+    small disconnected regions around leaves or background.
+    """
+
+    if mask is None:
+        return np.zeros(
+            (0, 0),
+            dtype=np.uint8
+        )
+
+    num_labels, labels, stats, _ = (
+        cv2.connectedComponentsWithStats(
+            mask,
+            connectivity=8
+        )
+    )
+
+    if num_labels <= 1:
+
+        return np.zeros_like(
+            mask
+        )
+
+    largest_label = 1 + int(
+        np.argmax(
+            stats[
+                1:,
+                cv2.CC_STAT_AREA
+            ]
+        )
+    )
+
+    result = np.zeros_like(
+        mask
+    )
+
+    result[
+        labels == largest_label
+    ] = 255
+
+    return result
+
+
+# ============================================================
+# 5. FILL HOLES
+# ============================================================
+
+def fill_holes(
+    mask: np.ndarray
+) -> np.ndarray:
+    """
+    Fill holes inside the detected fruit.
+
+    This helps preserve tomato regions containing highlights
+    or internal dark/light variations.
+    """
+
+    contours, _ = cv2.findContours(
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    if not contours:
+        return mask.copy()
+
+    result = np.zeros_like(
+        mask
+    )
+
+    cv2.drawContours(
+        result,
+        contours,
+        -1,
+        255,
+        cv2.FILLED
+    )
+
+    return result
+
+
+# ============================================================
+# 6. BOUNDARY BAND
+# ============================================================
+
+def boundary_band(
+    mask: np.ndarray,
+    band_px: int
+) -> np.ndarray:
+    """
+    Return pixels close to the boundary of the mask.
+    """
+
+    distance = cv2.distanceTransform(
+        (mask > 0).astype(
+            np.uint8
+        ),
+        cv2.DIST_L2,
+        5
+    )
+
+    return (
+        (mask > 0)
+        &
+        (distance <= band_px)
+    )
+
+
+# ============================================================
+# 7. REMOVE LEAVES / STEMS / SHADOW SPILL
+# ============================================================
+
+def remove_non_fruit_boundary(
+    mask: np.ndarray,
+    image: np.ndarray,
+    band_fraction: float = BAND_FRACTION
+) -> np.ndarray:
+    """
+    Clean the outer boundary of the rembg mask.
+
+    This removes obvious:
+
+        - green leaves
+        - green stem/calyx
+        - dark external shadow spill
+        - bright background halo
+
+    The interior of the fruit is deliberately left untouched.
+    """
+
+    if np.count_nonzero(
+        mask
+    ) == 0:
+
+        return mask.copy()
+
+    area = float(
+        np.count_nonzero(
+            mask
+        )
+    )
+
+    # Estimate equivalent diameter from area.
+    diameter = max(
+        8.0,
+        2.0 * np.sqrt(
+            area / np.pi
+        )
+    )
+
+    band_px = max(
+        3,
+        int(
+            round(
+                band_fraction * diameter
+            )
+        )
+    )
+
+    rim_px = max(
+        2,
+        band_px // 3
+    )
+
+    band = boundary_band(
+        mask,
+        band_px
+    )
+
+    rim = boundary_band(
+        mask,
+        rim_px
+    )
+
+    hsv = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2HSV
+    )
 
     lab = cv2.cvtColor(
         image,
         cv2.COLOR_BGR2LAB
     )
 
-    lab_float = lab.astype(np.float32)
-    difference = np.linalg.norm(
-        lab_float - background_color,
-        axis=2
-    )
-    chroma_difference = np.linalg.norm(
-        lab_float[:, :, 1:] - background_color[1:],
-        axis=2
+    h, s, v = cv2.split(
+        hsv
     )
 
-    mask = np.zeros(
-        difference.shape,
-        dtype=np.uint8
+    a = lab[:, :, 1]
+
+    # --------------------------------------------------------
+    # Green vegetation
+    # --------------------------------------------------------
+
+    vegetation = (
+        (
+            (h >= 35)
+            &
+            (h <= 100)
+            &
+            (s >= 60)
+        )
+        |
+        (
+            (h >= 30)
+            &
+            (h <= 110)
+            &
+            (s >= 45)
+            &
+            (a < 120)
+        )
     )
-    mask[(difference > threshold) & (chroma_difference > threshold)] = 255
 
-    return mask
+    # --------------------------------------------------------
+    # Dark desaturated regions
+    #
+    # These are likely shadow/background spill when they occur
+    # directly on the outside rim.
+    # --------------------------------------------------------
 
+    shadow = (
+        (v < 70)
+        &
+        (s < 60)
+    )
 
-# ============================================================
-# 2b. REMOVE FULL-WIDTH BANDS (watermark banners, frame edges)
-# ============================================================
+    # --------------------------------------------------------
+    # Bright low-saturation background halo
+    # --------------------------------------------------------
 
-def remove_edge_bands(mask: np.ndarray, band_fraction: float = 0.85) -> np.ndarray:
-    """
-    Zero out rows/columns that are foreground almost across the whole image.
-    A fruit never spans 85% of the image width, but a watermark banner,
-    a table edge or a scanner border does. Without this, the banner merges
-    with the fruit and the whole contour is rejected.
-    """
+    halo = (
+        (s < 45)
+        &
+        (v > 170)
+    )
+
+    remove = np.zeros_like(
+        mask,
+        dtype=bool
+    )
+
+    # Green vegetation anywhere in boundary band.
+    remove |= (
+        band &
+        vegetation
+    )
+
+    # Shadow/halo only on the narrow outer rim.
+    remove |= (
+        rim &
+        (
+            shadow |
+            halo
+        )
+    )
+
     result = mask.copy()
-    fg = result > 0
-    h, w = fg.shape
-    edge_h, edge_w = int(0.2 * h), int(0.2 * w)   # banners live at the edges only
-    rows = fg.mean(axis=1) >= band_fraction
-    cols = fg.mean(axis=0) >= band_fraction
-    rows[edge_h: h - edge_h] = False
-    cols[edge_w: w - edge_w] = False
-    result[rows, :] = 0
-    result[:, cols] = 0
+
+    result[
+        remove
+    ] = 0
+
     return result
 
 
 # ============================================================
-# 3. CLEAN MASK
+# 8. SMOOTH MASK
 # ============================================================
 
-def clean_mask(
+def smooth_mask(
     mask: np.ndarray,
-    kernel_size: int = 7
+    morphology_kernel: int = 7
 ) -> np.ndarray:
     """
-    Clean the segmentation mask using morphological operations.
+    Smooth the segmentation boundary.
 
-    Opening:
-        Removes small isolated noise.
-
-    Closing:
-        Fills small holes and connects small gaps.
+    morphology_kernel comes from the existing AuraInspect
+    Day 4 API.
     """
 
-    if kernel_size < 1:
-        kernel_size = 1
+    if np.count_nonzero(
+        mask
+    ) == 0:
 
-    if kernel_size % 2 == 0:
-        kernel_size += 1
+        return mask.copy()
+
+    # Use the project's requested kernel where possible.
+    k = int(
+        morphology_kernel
+    )
+
+    if k < 3:
+        k = 3
+
+    if k % 2 == 0:
+        k += 1
 
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
-        (kernel_size, kernel_size)
+        (k, k)
     )
 
-    # Remove small noise
-    cleaned = cv2.morphologyEx(
+    result = cv2.morphologyEx(
         mask,
-        cv2.MORPH_OPEN,
-        kernel
-    )
-
-    # Fill small holes and gaps
-    cleaned = cv2.morphologyEx(
-        cleaned,
         cv2.MORPH_CLOSE,
         kernel
     )
 
-    return cleaned
-
-
-# ============================================================
-# 4. FIND LARGEST VALID CONTOUR
-# ============================================================
-
-def _border_contact_fraction(contour, shape) -> float:
-    """Length of the contour lying on the image frame / total contour length."""
-    h, w = shape[:2]
-    blank = np.zeros((h, w), dtype=np.uint8)
-    cv2.drawContours(blank, [contour], -1, 255, cv2.FILLED)
-    on_frame = (
-        int(np.count_nonzero(blank[0, :])) + int(np.count_nonzero(blank[-1, :]))
-        + int(np.count_nonzero(blank[:, 0])) + int(np.count_nonzero(blank[:, -1]))
+    result = cv2.morphologyEx(
+        result,
+        cv2.MORPH_OPEN,
+        kernel
     )
-    perimeter = cv2.arcLength(contour, True)
-    return float(on_frame / perimeter) if perimeter > 0 else 1.0
 
+    # Very light Gaussian smoothing.
+    blurred = cv2.GaussianBlur(
+        result,
+        (0, 0),
+        sigmaX=1.2
+    )
 
-def find_largest_valid_contour(
-    mask: np.ndarray,
-    min_area_ratio: float = 0.01,
-    max_area_ratio: float = 0.90,
-    max_border_contact: float = 0.18,
-) -> Optional[np.ndarray]:
-    """
-    Pick the most fruit-like contour.
+    _, result = cv2.threshold(
+        blurred,
+        127,
+        255,
+        cv2.THRESH_BINARY
+    )
 
-    * area must be between min/max ratio
-    * a small touch of the frame (stem tip, shadow) is tolerated; a fruit
-      that is really cut off (>18% of its outline on the frame) is rejected
-    * score = area, weighted down the further the blob is from the centre
-    """
-    height, width = mask.shape[:2]
-    image_area = height * width
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    best, best_score = None, -1.0
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        ratio = area / image_area
-        if ratio < min_area_ratio or ratio > max_area_ratio:
-            continue
-        if _border_contact_fraction(contour, mask.shape) > max_border_contact:
-            continue
-        m = cv2.moments(contour)
-        if m["m00"] <= 0:
-            continue
-        cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
-        dist = np.hypot((cx - width / 2) / width, (cy - height / 2) / height)
-        score = area * (1.0 - min(dist, 0.9))
-        if score > best_score:
-            best, best_score = contour, score
-    return best
+    return result
 
 
 # ============================================================
-# 5. REMOVE REFERENCE OBJECT
+# 9. REFERENCE / CALIBRATION REGION
 # ============================================================
 
 def remove_reference_region(
@@ -238,26 +583,35 @@ def remove_reference_region(
     ] = None
 ) -> np.ndarray:
     """
-    Remove the calibration/reference object from the mask.
+    Remove an optional calibration/reference region.
 
-    reference_roi format:
+    Format:
 
         (x, y, width, height)
-
-    If reference_roi is None, nothing is removed.
     """
 
     if reference_roi is None:
         return mask.copy()
 
-    x, y, width, height = reference_roi
+    x, y, width, height = (
+        reference_roi
+    )
 
     result = mask.copy()
 
-    image_height, image_width = result.shape
+    image_height, image_width = (
+        result.shape
+    )
 
-    x1 = max(0, x)
-    y1 = max(0, y)
+    x1 = max(
+        0,
+        x
+    )
+
+    y1 = max(
+        0,
+        y
+    )
 
     x2 = min(
         image_width,
@@ -269,116 +623,142 @@ def remove_reference_region(
         y + height
     )
 
-    result[y1:y2, x1:x2] = 0
+    result[
+        y1:y2,
+        x1:x2
+    ] = 0
 
     return result
 
 
 # ============================================================
-# 6. CREATE FINAL TOMATO MASK
+# 10. FINAL MASK
 # ============================================================
-
-def _foreground_evidence(image: np.ndarray) -> np.ndarray:
-    """
-    Fruit evidence on a plain light background.
-
-    Saturation is the key cue: a white/grey background AND its cast shadow
-    both have very low saturation, while ripe, rotten or green fruit and
-    stems do not. Very dark pixels (rot, black spots) count too.
-    Distance-from-background in LAB is NOT used, because soft shadows
-    differ from the background in lightness and leak into the mask.
-    """
-    h, w = image.shape[:2]
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    sat = cv2.GaussianBlur(hsv[:, :, 1], (0, 0), 1.5)
-    val = cv2.GaussianBlur(hsv[:, :, 2], (0, 0), 1.5)
-
-    b = max(2, int(min(h, w) * 0.04))
-    border = np.concatenate([
-        hsv[:b].reshape(-1, 3), hsv[-b:].reshape(-1, 3),
-        hsv[:, :b].reshape(-1, 3), hsv[:, -b:].reshape(-1, 3),
-    ])
-    bg_sat = float(np.median(border[:, 1]))
-    bg_val = float(np.median(border[:, 2]))
-
-    # Otsu over the clearly coloured pixels separates "fruit colour" from
-    # "tinted shadow"; never go below 55 (shadow / paper tint).
-    coloured = sat[sat > bg_sat + 25]
-    sat_t = bg_sat + 55.0
-    if coloured.size > 500:
-        otsu, _ = cv2.threshold(coloured.reshape(-1, 1), 0, 255,
-                                cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        sat_t = max(sat_t, min(float(otsu), bg_sat + 90.0))
-
-    fg = (sat > sat_t) | (val < bg_val - 110)
-    return fg.astype(np.uint8) * 255
-
-
-def _fill_holes(mask: np.ndarray) -> np.ndarray:
-    """Fill every hole not connected to the image border (frame-padded flood)."""
-    h, w = mask.shape
-    padded = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
-    flood = padded.copy()
-    cv2.floodFill(flood, None, (0, 0), 255)
-    holes = cv2.bitwise_not(flood)[1:-1, 1:-1]
-    return mask | holes
-
 
 def create_final_mask(
     image: np.ndarray,
-    background_threshold: float = 18.0,   # kept for API compatibility
+    background_threshold: float = 18.0,
     morphology_kernel: int = 7,
-    reference_roi: Optional[Tuple[int, int, int, int]] = None
+    reference_roi: Optional[
+        Tuple[int, int, int, int]
+    ] = None,
+    model_name: str = DEFAULT_MODEL,
+    alpha_threshold: Optional[int] = None
 ) -> np.ndarray:
     """
-    Tomato segmentation for a plain light background.
+    Complete AuraInspect tomato segmentation.
 
-    saturation evidence -> drop banners/reference -> close + fill holes
-    -> largest central blob -> strip stem/leaves -> convex hull of the body.
+    NOTE:
+
+    background_threshold is retained for compatibility with
+    the existing Day 4 test interface.
+
+    The actual foreground extraction is now handled by rembg,
+    so this threshold is not used as a color-segmentation
+    threshold.
     """
+
     if image is None:
-        raise ValueError("Input image is None.")
+        raise ValueError(
+            "Input image is None."
+        )
 
-    h, w = image.shape[:2]
-    empty = np.zeros((h, w), dtype=np.uint8)
+    if image.ndim != 3:
+        raise ValueError(
+            "Input image must be a 3-channel BGR image."
+        )
 
-    raw = _foreground_evidence(image)
-    raw = remove_edge_bands(raw)
-    raw = remove_reference_region(raw, reference_roi)
+    # --------------------------------------------------------
+    # STEP 1
+    # Neural saliency segmentation
+    # --------------------------------------------------------
 
-    k = max(3, int(0.012 * min(h, w))) | 1
-    ell = lambda n: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (n, n))
-    cleaned = cv2.morphologyEx(raw, cv2.MORPH_OPEN, ell(max(3, k // 2) | 1))
-    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, ell(k * 2 + 1))
-    cleaned = _fill_holes(cleaned)
+    alpha = compute_alpha(
+        image,
+        model_name=model_name
+    )
 
-    contour = find_largest_valid_contour(cleaned)
-    if contour is None:
-        return empty
+    # --------------------------------------------------------
+    # STEP 2
+    # Alpha -> binary mask
+    # --------------------------------------------------------
 
-    body = empty.copy()
-    cv2.drawContours(body, [contour], -1, 255, cv2.FILLED)
+    mask = alpha_to_mask(
+        alpha,
+        threshold=alpha_threshold
+    )
 
-    # strip stem / leaves / thin attachments, then take the convex hull
-    diameter = np.sqrt(4.0 * cv2.contourArea(contour) / np.pi)
-    ko = int(0.16 * diameter) | 1
-    opened = cv2.morphologyEx(body, cv2.MORPH_OPEN, ell(ko))
-    cnts, _ = cv2.findContours(opened, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not cnts:
-        final = body
-    else:
-        core = max(cnts, key=cv2.contourArea)
-        hull = cv2.convexHull(core)
-        final = empty.copy()
-        cv2.drawContours(final, [hull], -1, 255, cv2.FILLED)
-        # a hull far bigger than the body means something leaked in
-        if np.count_nonzero(final) > 1.25 * np.count_nonzero(opened):
-            final = opened
-    return final
+    # --------------------------------------------------------
+    # STEP 3
+    # Keep single main object
+    # --------------------------------------------------------
+
+    mask = largest_component(
+        mask
+    )
+
+    # --------------------------------------------------------
+    # STEP 4
+    # Fill internal holes
+    # --------------------------------------------------------
+
+    mask = fill_holes(
+        mask
+    )
+
+    # --------------------------------------------------------
+    # STEP 5
+    # Remove leaves/stems/shadow from boundary
+    # --------------------------------------------------------
+
+    mask = remove_non_fruit_boundary(
+        mask,
+        image
+    )
+
+    # --------------------------------------------------------
+    # STEP 6
+    # Detached fragments are removed
+    # --------------------------------------------------------
+
+    mask = largest_component(
+        mask
+    )
+
+    # --------------------------------------------------------
+    # STEP 7
+    # Fill holes again after boundary cleanup
+    # --------------------------------------------------------
+
+    mask = fill_holes(
+        mask
+    )
+
+    # --------------------------------------------------------
+    # STEP 8
+    # Smooth boundary
+    # --------------------------------------------------------
+
+    mask = smooth_mask(
+        mask,
+        morphology_kernel=morphology_kernel
+    )
+
+    # --------------------------------------------------------
+    # STEP 9
+    # Optional calibration/reference region
+    # --------------------------------------------------------
+
+    mask = remove_reference_region(
+        mask,
+        reference_roi
+    )
+
+    return mask
 
 
 # ============================================================
-# 7. CREATE OVERLAY
+# 11. CREATE OVERLAY
 # ============================================================
 
 def create_overlay(
@@ -386,10 +766,7 @@ def create_overlay(
     mask: np.ndarray
 ) -> np.ndarray:
     """
-    Create an inspection overlay.
-
-    The detected tomato is highlighted and its boundary
-    is drawn around the segmentation.
+    Create green transparent segmentation overlay.
     """
 
     overlay = image.copy()
@@ -403,43 +780,56 @@ def create_overlay(
     if not contours:
         return overlay
 
-    largest_contour = max(
+    largest = max(
         contours,
         key=cv2.contourArea
     )
 
-    # Green overlay layer
-    color_layer = np.zeros_like(image)
-    color_layer[:, :, 1] = 255
+    # --------------------------------------------------------
+    # Green highlight
+    # --------------------------------------------------------
 
-    tomato_pixels = mask > 0
+    highlight = np.zeros_like(
+        image
+    )
 
-    alpha = 0.35
+    highlight[:, :, 1] = 255
 
-    if np.any(tomato_pixels):
+    tomato_pixels = (
+        mask > 0
+    )
 
-        overlay[tomato_pixels] = cv2.addWeighted(
+    if np.any(
+        tomato_pixels
+    ):
+
+        overlay[
+            tomato_pixels
+        ] = cv2.addWeighted(
             image[tomato_pixels],
-            1.0 - alpha,
-            color_layer[tomato_pixels],
-            alpha,
+            0.65,
+            highlight[tomato_pixels],
+            0.35,
             0
         )
 
-    # Draw tomato boundary
+    # --------------------------------------------------------
+    # Boundary
+    # --------------------------------------------------------
+
     cv2.drawContours(
         overlay,
-        [largest_contour],
-        contourIdx=-1,
-        color=(0, 255, 0),
-        thickness=2
+        [largest],
+        -1,
+        (0, 255, 0),
+        2
     )
 
     return overlay
 
 
 # ============================================================
-# 8. DAY 3 MAIN SEGMENTATION FUNCTION
+# 12. MAIN SEGMENTATION FUNCTION
 # ============================================================
 
 def segment_tomato(
@@ -449,17 +839,17 @@ def segment_tomato(
     reference_roi: Optional[
         Tuple[int, int, int, int]
     ] = None
-) -> Tuple[np.ndarray, np.ndarray]:
+) -> Tuple[
+    np.ndarray,
+    np.ndarray
+]:
     """
-    Main tomato segmentation function.
+    Main AuraInspect segmentation interface.
 
     Returns:
 
-        mask:
-            Binary tomato mask.
-
-        overlay:
-            Original image with segmentation overlay.
+        mask
+        overlay
     """
 
     mask = create_final_mask(
@@ -474,47 +864,51 @@ def segment_tomato(
         mask
     )
 
-    return mask, overlay
+    return (
+        mask,
+        overlay
+    )
 
 
 # ============================================================
-# 9. CALCULATE MASK AREA RATIO
+# 13. MASK AREA RATIO
 # ============================================================
 
 def calculate_mask_area_ratio(
     mask: np.ndarray
 ) -> float:
     """
-    Calculate the fraction of the image occupied by the
-    detected tomato mask.
-
-    Example:
-
-        mask area = 300,000 pixels
-        image area = 1,000,000 pixels
-
-        ratio = 0.30
+    Calculate fraction of image occupied by fruit.
     """
 
     if mask is None:
         return 0.0
 
-    height, width = mask.shape[:2]
+    height, width = (
+        mask.shape[:2]
+    )
 
-    total_pixels = height * width
+    total_pixels = (
+        height *
+        width
+    )
 
     if total_pixels == 0:
         return 0.0
 
-    fruit_pixels = np.count_nonzero(mask)
+    fruit_pixels = np.count_nonzero(
+        mask
+    )
 
     return float(
-        fruit_pixels / total_pixels
+        fruit_pixels /
+        total_pixels
     )
 
 
 # ============================================================
-# 10. DAY 4 SEGMENTATION EVALUATION
+# 14. SEGMENTATION QUALITY (kept from the project's original version:
+#     rejects fruit cut off by the image frame and multi-blob masks)
 # ============================================================
 
 def evaluate_segmentation(
@@ -574,7 +968,7 @@ def evaluate_segmentation(
 
 
 # ============================================================
-# 11. DAY 4 COMPLETE FUNCTION
+# 15. DAY 4 COMPATIBLE PUBLIC FUNCTION
 # ============================================================
 
 def segment_tomato_with_quality(
@@ -592,7 +986,7 @@ def segment_tomato_with_quality(
     str
 ]:
     """
-    Day 4 tomato segmentation interface.
+    Existing AuraInspect Day 4 API.
 
     Returns:
 
@@ -618,10 +1012,208 @@ def segment_tomato_with_quality(
         mask
     )
 
+    # Project contract (kept from the original segmentation module):
+    # when segmentation fails (fruit cut off by the frame, several blobs,
+    # wrong size), return an EMPTY mask, a plain overlay and ratio 0.0,
+    # so nothing downstream measures a half-found fruit.
+    if not fruit_found:
+        mask = np.zeros_like(mask)
+        overlay = image.copy()
+        mask_area_ratio = 0.0
+
     return (
         mask,
         overlay,
         fruit_found,
         mask_area_ratio,
         segmentation_quality
+    )
+
+
+# ============================================================
+# 16. OPTIONAL VALIDATION METRICS
+# ============================================================
+
+def fruit_color_reference(
+    image: np.ndarray
+) -> np.ndarray:
+    """
+    Red/orange proxy for validation only.
+
+    This is NOT used to generate the segmentation mask.
+    """
+
+    hsv = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2HSV
+    )
+
+    h, s, v = cv2.split(
+        hsv
+    )
+
+    red_or_orange = (
+        (h <= 30)
+        |
+        (h >= 155)
+    )
+
+    return (
+        red_or_orange
+        &
+        (s >= 70)
+        &
+        (v >= 50)
+    ).astype(
+        np.uint8
+    ) * 255
+
+
+def vegetation_fraction(
+    image: np.ndarray,
+    mask: np.ndarray
+) -> float:
+    """
+    Percentage of masked pixels that appear to be vegetation.
+
+    Useful for evaluating whether leaves/stems are leaking into
+    the fruit mask.
+    """
+
+    fruit_pixels = (
+        mask > 0
+    )
+
+    if not np.any(
+        fruit_pixels
+    ):
+        return 0.0
+
+    hsv = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2HSV
+    )
+
+    h, s, _ = cv2.split(
+        hsv
+    )
+
+    vegetation = (
+        (h >= 35)
+        &
+        (h <= 100)
+        &
+        (s >= 40)
+    )
+
+    return float(
+        vegetation[
+            fruit_pixels
+        ].mean()
+        * 100.0
+    )
+
+
+def mask_iou_with_proxy(
+    image: np.ndarray,
+    mask: np.ndarray
+) -> float:
+    """
+    Compare segmentation with a simple red/orange color proxy.
+
+    This is only a validation metric.
+    """
+
+    proxy = (
+        fruit_color_reference(
+            image
+        ) > 0
+    )
+
+    detected = (
+        mask > 0
+    )
+
+    union = np.logical_or(
+        detected,
+        proxy
+    )
+
+    if not np.any(
+        union
+    ):
+        return 0.0
+
+    intersection = np.logical_and(
+        detected,
+        proxy
+    )
+
+    return float(
+        intersection.sum()
+        /
+        union.sum()
+    )
+
+
+def boundary_edge_strength(
+    image: np.ndarray,
+    mask: np.ndarray
+) -> float:
+    """
+    Measure average image gradient along the detected boundary.
+    """
+
+    contours, _ = cv2.findContours(
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_NONE
+    )
+
+    if not contours:
+        return 0.0
+
+    gray = cv2.cvtColor(
+        image,
+        cv2.COLOR_BGR2GRAY
+    )
+
+    grad_x = cv2.Sobel(
+        gray,
+        cv2.CV_32F,
+        1,
+        0,
+        ksize=3
+    )
+
+    grad_y = cv2.Sobel(
+        gray,
+        cv2.CV_32F,
+        0,
+        1,
+        ksize=3
+    )
+
+    magnitude = cv2.magnitude(
+        grad_x,
+        grad_y
+    )
+
+    largest = max(
+        contours,
+        key=cv2.contourArea
+    )
+
+    points = largest.reshape(
+        -1,
+        2
+    )
+
+    values = magnitude[
+        points[:, 1],
+        points[:, 0]
+    ]
+
+    return float(
+        values.mean()
     )
