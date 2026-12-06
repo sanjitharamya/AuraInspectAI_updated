@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import cv2
@@ -97,7 +98,12 @@ def calculate_defect_pct(image: np.ndarray, mask: np.ndarray) -> float:
     # ---------------------------------------------------------
     # 4. Explicit abnormalities
     # ---------------------------------------------------------
-    green_region = (h >= 30) & (h <= 95) & (s >= 45) & (v <= 220)
+    # green = clearly shifted away from THIS fruit's own colour, so a green
+    # (unripe) or yellow tomato is not all "green defect"
+    green_region = (
+        (h >= 30) & (h <= 95) & (s >= 45) & (v <= 220)
+        & ((hue - median_hue) >= 20.0)
+    )
 
     # brown = darker than the fruit AND hue shifted toward orange/brown
     # relative to this fruit's own colour (not a fixed hue range)
@@ -247,6 +253,15 @@ def assess_defect(image: np.ndarray, mask: np.ndarray) -> "tuple[float, bool]":
 
     limit = _defect_limit()
     disagree = (model_pct > limit) != (heuristic > limit)
+
+    # Clearly bad fruit goes straight to Bin 4: when the U-Net is far above
+    # the limit, the weaker colour method disagreeing is not a reason to ask
+    # a person. Only fruit close to the limit is reviewed.
+    # Set AURA_DEFECT_REJECT_BAND=0 to disable (always review disagreements).
+    reject_band = float(os.environ.get("AURA_DEFECT_REJECT_BAND", "5"))
+    if reject_band > 0 and model_pct >= limit + reject_band:
+        disagree = False
+
     return float(model_pct), bool(disagree)
 
 

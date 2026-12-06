@@ -90,6 +90,63 @@ def get_session(
     return _SESSIONS[model_name]
 
 
+
+# ============================================================
+# 1b. TRAINED TOMATO U-NET BACKEND (optional, added)
+# ============================================================
+# AURA_SEG_BACKEND = rembg (default) | auto | unet
+#   rembg -> original rembg/ISNet behaviour exactly as before (DEFAULT)
+#   auto  -> trained tomato U-Net first, rembg if the U-Net mask fails the quality gate
+#   unet  -> U-Net only (error if unavailable)
+# Use auto/unet only with a full-quality (FP32) segmentation checkpoint:
+#   export AURA_SEG_CHECKPOINT=/path/to/original.pth
+# Every step after the raw mask (largest component, hole fill, boundary
+# cleanup, smoothing, quality gates) is unchanged.
+
+import os as _os
+
+_UNET = {"seg": None, "failed": False, "force_rembg": False}
+
+
+def _unet_segmenter():
+    """Return the cached TomatoSegmenter, or None when it cannot be used."""
+    backend = _os.environ.get("AURA_SEG_BACKEND", "rembg").lower()
+    if backend == "rembg" or _UNET["failed"] or _UNET["force_rembg"]:
+        return None
+    if _UNET["seg"] is None:
+        try:
+            from vision.tomato_unet.segmentation import TomatoSegmenter
+            # AURA_SEG_CHECKPOINT = path to your original FP32 .pth (optional)
+            ckpt = _os.environ.get("AURA_SEG_CHECKPOINT") or None
+            _UNET["seg"] = TomatoSegmenter(checkpoint_path=ckpt, device="cpu")
+            if not ckpt:
+                print(
+                    "[AuraInspect] WARNING: segmentation U-Net is the INT8-COMPRESSED "
+                    "checkpoint. For full accuracy set AURA_SEG_CHECKPOINT to your "
+                    "original FP32 .pth file."
+                )
+        except Exception as exc:
+            if backend == "unet":
+                raise
+            _UNET["failed"] = True
+            print(f"[AuraInspect] U-Net segmentation unavailable, using rembg: {exc}")
+            return None
+    return _UNET["seg"]
+
+
+def unet_mask(image: np.ndarray) -> Optional[np.ndarray]:
+    """Binary 0/255 mask from the trained U-Net, or None to fall back to rembg."""
+    seg = _unet_segmenter()
+    if seg is None:
+        return None
+    try:
+        return seg.predict(image)
+    except Exception as exc:
+        if _os.environ.get("AURA_SEG_BACKEND", "rembg").lower() == "unet":
+            raise
+        print(f"[AuraInspect] U-Net segmentation failed, using rembg: {exc}")
+        return None
+
 # ============================================================
 # 2. COMPUTE SALIENCY ALPHA
 # ============================================================
@@ -673,20 +730,26 @@ def create_final_mask(
     # Neural saliency segmentation
     # --------------------------------------------------------
 
-    alpha = compute_alpha(
-        image,
-        model_name=model_name
+    mask = unet_mask(
+        image
     )
 
-    # --------------------------------------------------------
-    # STEP 2
-    # Alpha -> binary mask
-    # --------------------------------------------------------
+    if mask is None:
 
-    mask = alpha_to_mask(
-        alpha,
-        threshold=alpha_threshold
-    )
+        alpha = compute_alpha(
+            image,
+            model_name=model_name
+        )
+
+        # ----------------------------------------------------
+        # STEP 2
+        # Alpha -> binary mask
+        # ----------------------------------------------------
+
+        mask = alpha_to_mask(
+            alpha,
+            threshold=alpha_threshold
+        )
 
     # --------------------------------------------------------
     # STEP 3
@@ -1011,6 +1074,33 @@ def segment_tomato_with_quality(
     ) = evaluate_segmentation(
         mask
     )
+
+    # Rescue: if the trained U-Net mask fails the quality gate, try rembg once
+    # (AURA_SEG_BACKEND=auto only). The gate itself is unchanged.
+    if (
+        not fruit_found
+        and _os.environ.get("AURA_SEG_BACKEND", "rembg").lower() == "auto"
+        and _UNET["seg"] is not None
+        and not _UNET["failed"]
+    ):
+        _UNET["force_rembg"] = True
+        try:
+            mask2, overlay2 = segment_tomato(
+                image=image,
+                background_threshold=background_threshold,
+                morphology_kernel=morphology_kernel,
+                reference_roi=reference_roi
+            )
+            found2, ratio2, quality2 = evaluate_segmentation(mask2)
+            if found2:
+                mask, overlay = mask2, overlay2
+                fruit_found, mask_area_ratio, segmentation_quality = (
+                    found2, ratio2, quality2
+                )
+        except Exception as exc:
+            print(f"[AuraInspect] rembg rescue failed: {exc}")
+        finally:
+            _UNET["force_rembg"] = False
 
     # Project contract (kept from the original segmentation module):
     # when segmentation fails (fruit cut off by the frame, several blobs,

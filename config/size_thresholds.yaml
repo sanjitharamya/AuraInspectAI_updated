@@ -13,4 +13,4 @@ size_thresholds:
 # so Bin 1 / Bin 2 only happen below 2%. 1.0 is a starting point; choose the final value
 # from the MARGIN subset once it is labelled.
 review_margins:
-  initial_placeholder_points: 1.0
+  initial_placeholder_points: 0.5
