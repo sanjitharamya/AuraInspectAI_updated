@@ -1,0 +1,10 @@
+Split,Category,Image_Count,Format,Dimensions
+train,Anthracnose,1080,PNG,512x512
+train,fruit_fly,918,PNG,512x512
+train,healthy_guava,649,PNG,512x512
+val,Anthracnose,308,PNG,512x512
+val,fruit_fly,262,PNG,512x512
+val,healthy_guava,185,PNG,512x512
+test,Anthracnose,156,PNG,512x512
+test,fruit_fly,132,PNG,512x512
+test,healthy_guava,94,PNG,512x512

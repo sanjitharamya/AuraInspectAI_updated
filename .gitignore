@@ -20,10 +20,7 @@ backup_before_latest_changes/
 # Ignore model files except the required trained defect model
 models/*.pth
 !models/defect_unet_best_20261008_174717.pth
-.venv/
-.venv*/
-__pycache__/
-.pytest_cache/
-debug_out/
-compare_out/
-.DS_Store
+
+GuavaDiseaseDataset_group_split/
+
+GuavaDiseaseDataset_group_split/
