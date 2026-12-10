@@ -9,6 +9,7 @@ from core.quality import evaluate_image_quality
 from core.quality_config import check_quality
 from core.size_measurement import measure_tomato_dimensions_px
 from vision.segmentation import segment_tomato_with_quality
+from vision.guava_segmentation import segment_guava
 from vision import defect_model
 
 
@@ -311,12 +312,18 @@ def inspect_array(image: Any, crop: str) -> VisionResult:
     if not quality_status["quality_ok"]:
         review_reasons.append("image_quality")
 
-    # Guava is intentionally not implemented yet.
     if crop == "guava":
+        mask, overlay, fruit_found, _mask_area_ratio, seg_quality = segment_guava(image)
+
+        if not fruit_found:
+            review_reasons.append("segmentation_failure")
+
         return VisionResult(
-            fruit_found=False,
+            fruit_found=fruit_found,
             crop=crop,
-            segmentation_quality="not_implemented",
+            segmentation_quality=seg_quality,
+            mask=mask,
+            overlay=overlay,
             blur_value=quality["blur_score"],
             brightness_value=quality["brightness"],
             review_reasons=review_reasons,
